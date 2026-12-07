@@ -112,6 +112,8 @@ async function findFiles(dir: string, baseDir: string, extensions: string[]): Pr
 	for (const entry of entries) {
 		const fullPath = join(dir, entry.name);
 		if (entry.isDirectory()) {
+			// A local source can be a dev checkout; its dependencies aren't the module's assets.
+			if (entry.name === "node_modules" || entry.name === ".git") continue;
 			results.push(...await findFiles(fullPath, baseDir, extensions));
 		} else if (extensions.some((ext) => entry.name.endsWith(ext))) {
 			results.push(fullPath);
@@ -121,8 +123,8 @@ async function findFiles(dir: string, baseDir: string, extensions: string[]): Pr
 	return results;
 }
 
-async function copyAssetsToMigration(moduleRoot: string): Promise<number> {
-	const migrationDir = join("src", "migration");
+async function copyAssetsToMigration(moduleRoot: string, modulePath: string): Promise<number> {
+	const migrationDir = join(modulePath, "src", "migration");
 	await mkdir(migrationDir, { recursive: true });
 
 	const cssJsFiles = await findFiles(moduleRoot, moduleRoot, [".css", ".js"]);
@@ -269,7 +271,7 @@ export async function migrateFrom(source: string, modulePath: string, p: Spinner
 		}
 
 		p.message("Extracting CSS and JS assets...");
-		const assetCount = await copyAssetsToMigration(moduleRoot);
+		const assetCount = await copyAssetsToMigration(moduleRoot, modulePath);
 		p.message(`Copied ${assetCount} asset(s) to src/migration/`);
 
 		p.message(`Migration complete! ${newPacks.length} pack(s) processed.${tempDir ? ` Extracted module kept in ${cyan(tempDir)}.` : ""}`);

@@ -1,4 +1,4 @@
-import type { Plugin, UserConfig } from "vite";
+import type { UserConfig } from "vite";
 import path from "node:path";
 import fs from 'node:fs';
 import vttSync from "foundryvtt-sync/vite";

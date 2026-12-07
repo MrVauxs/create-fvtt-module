@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdtemp, rm, readFile, mkdir, writeFile } from "fs/promises";
+import { mkdtemp, rm, readFile, mkdir, writeFile, cp } from "fs/promises";
 import { existsSync } from "fs";
 import { tmpdir } from "os";
 import { join, dirname } from "path";
@@ -56,14 +56,31 @@ describe("scaffoldModule (end-to-end against real templates)", () => {
 		expect(mod.compatibility).toEqual({ minimum: "13", verified: "13", maximum: "" });
 	});
 
-	it("does not copy node_modules/.git from the template", async () => {
+	it("does not copy local dev artifacts from the template", async () => {
 		const config = makeConfig();
 		const modulePath = join(workDir, config.id);
 
-		await scaffoldModule(config, { templatesDir, modulePath });
+		// Plant the artifacts a template folder gathers during local development.
+		const localTemplates = join(workDir, "templates");
+		const localVite = join(localTemplates, "vite");
+		await cp(join(templatesDir, "vite"), localVite, {
+			recursive: true,
+			filter: (source) => !source.includes("node_modules"),
+		});
+		const artifactDirs = ["node_modules", ".git", "dist", ".vite-cache"];
+		const artifactFiles = ["bun.lock", "package-lock.json", "yarn.lock", ".env"];
+		for (const name of artifactDirs) {
+			await mkdir(join(localVite, name), { recursive: true });
+			await writeFile(join(localVite, name, "stale.txt"), "stale");
+		}
+		for (const name of artifactFiles) await writeFile(join(localVite, name), "stale");
 
-		expect(existsSync(join(modulePath, "node_modules"))).toBe(false);
-		expect(existsSync(join(modulePath, ".git"))).toBe(false);
+		await scaffoldModule(config, { templatesDir: localTemplates, modulePath });
+
+		for (const name of [...artifactDirs, ...artifactFiles]) {
+			expect(existsSync(join(modulePath, name)), name).toBe(false);
+		}
+		expect(existsSync(join(modulePath, ".env.example"))).toBe(true);
 	});
 
 	it("scaffolds the basic template too", async () => {

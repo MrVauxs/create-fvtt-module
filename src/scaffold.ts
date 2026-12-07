@@ -183,8 +183,9 @@ export async function scaffoldModule(config: ScaffoldConfig, options: ScaffoldOp
 	await mkdir(modulePath, { recursive: true });
 
 	report("Copying template...");
-	// Never carry a template's local dev artifacts into the new module.
-	const skipCopy = new Set(["node_modules", ".git"]);
+	// Never carry a template's local dev artifacts into the new module. A stale lockfile
+	// pins old dependencies, and `.env` holds the template author's own settings.
+	const skipCopy = new Set(["node_modules", ".git", "dist", ".vite-cache", "bun.lock", "package-lock.json", "yarn.lock", ".env"]);
 	await cp(join(templatesDir, config.template), modulePath, {
 		recursive: true,
 		filter: (source) => !skipCopy.has(basename(source)),

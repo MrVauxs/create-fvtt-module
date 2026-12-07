@@ -6,18 +6,23 @@ A CLI scaffolding tool for creating Foundry VTT modules.
 
 Requires Node.js 24 or newer, including for generated Vite projects.
 
-## Installation
+## Usage
 
-### Global Installation (for end users)
-
-Once published to npm, you can run the script:
+Run the latest version straight from npm:
 
 ```bash
-bunx create-fvtt-module
-npx create-fvtt-module
+bunx create-fvtt-module@latest
+npm create fvtt-module@latest
 ```
 
-Updating the package:
+Pass options after the package name (npm needs a `--` first):
+
+```bash
+bunx create-fvtt-module@latest "My Module" --auto-id --template vite
+npm create fvtt-module@latest -- "My Module" --auto-id --template vite
+```
+
+### Global Installation
 
 ```bash
 bun i -g create-fvtt-module@latest

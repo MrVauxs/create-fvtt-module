@@ -120,6 +120,17 @@ export default defineConfig(({ command }) => {
 					});
 				},
 			},
+			{
+				name: 'foundryvtt-empty-styles', // Vite emits no CSS file for empty styles, and Foundry refuses to load a module whose `styles` file is missing
+				apply: 'build',
+				enforce: 'post', // After Vite's own CSS plugin has added the stylesheet to the bundle
+				generateBundle(_, bundle) {
+					for (const style of moduleJSON.styles) {
+						const fileName = path.posix.relative("dist", style);
+						if (!(fileName in bundle)) this.emitFile({ type: "asset", fileName, source: "" });
+					}
+				},
+			},
 		],
 	} satisfies UserConfig;
 });

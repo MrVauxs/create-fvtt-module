@@ -2,37 +2,135 @@
 import * as p from "@clack/prompts";
 import { cyan, lightGreen, bold, lightCyan } from "kolorist";
 import { readFile } from "fs/promises";
-import { existsSync, readdirSync, statSync } from "fs";
-import { join, resolve, dirname } from "path";
+import { existsSync, readdirSync, realpathSync, statSync } from "fs";
+import { join, resolve, dirname, relative, isAbsolute, sep } from "path";
+import { homedir } from "os";
 import { fileURLToPath } from "url";
-import { spawn, execSync } from "child_process";
-import { parseArgs } from "util";
+import { spawn, exec, execSync } from "child_process";
+import { parseArgs, promisify } from "util";
 import { isNewerVersion, slugify, isValidModuleId, safeJsonParse, detectPackageManager, PackDefinition } from "./utils.js";
 import { scaffoldModule, type ScaffoldConfig } from "./scaffold.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const packageRoot = resolve(__dirname, "..");
 
 const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 const pm = detectPackageManager();
 
+/**
+ * Outdated copies scaffold outdated templates, so when npm has a newer version this offers
+ * to update and restarts the CLI on it with the same arguments. A global install is updated
+ * in place; a one-off run (bunx, npx, pnpm dlx) restarts through the same runner, pinned to
+ * the new version.
+ */
 async function checkForUpdates() {
+	// The restarted CLI skips this, so a copy that failed to update can't loop.
+	if (process.env.CREATE_FVTT_MODULE_RESTARTED) return;
+
+	let latest: string;
 	try {
-		const response = await fetch(`https://registry.npmjs.org/${pkg.name}/latest`);
+		const response = await fetch(`https://registry.npmjs.org/${pkg.name}/latest`, { signal: AbortSignal.timeout(5000) });
 		if (!response.ok) return;
-		const latestPkg = await response.json() as typeof pkg;
-		if (isNewerVersion(latestPkg.version, pkg.version)) {
-			const updateCommands: Record<string, string> = {
-				bun: `bun add -g ${pkg.name}@latest --no-cache`,
-				pnpm: `pnpm add -g ${pkg.name}@latest`,
-				yarn: `yarn global add ${pkg.name}@latest`,
-				npm: `npm install -g ${pkg.name}@latest`,
-			};
-			console.log(`\n${cyan("Update available:")} ${pkg.version} → ${latestPkg.version}`);
-			console.log(`Run: ${lightGreen(updateCommands[pm]!)}\n`);
-		}
+		latest = (await response.json() as typeof pkg).version;
 	} catch {
-		// silently fail if update check doesn't work
+		return; // Offline or the registry is down; carry on with this version.
 	}
+	// The version goes into a shell command below, so only accept plain semver.
+	if (!/^\d+\.\d+\.\d+(-[\w.]+)?$/.test(latest) || !isNewerVersion(latest, pkg.version)) return;
+
+	const spec = `${pkg.name}@${latest}`;
+	p.log.warn(`${cyan("Update available:")} ${pkg.version} → ${latest}`);
+
+	// A source checkout (`bun run dev`) updates through git.
+	if (!packageRoot.split(sep).includes("node_modules")) return;
+
+	const run = (command: string) => execSync(command, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+	const globalRoots = {
+		bun: () => join(process.env.BUN_INSTALL || join(homedir(), ".bun"), "install", "global", "node_modules"),
+		npm: () => run("npm root -g"),
+		pnpm: () => run("pnpm root -g"),
+		yarn: () => join(run("yarn global dir"), "node_modules"),
+	};
+	const owner = (Object.keys(globalRoots) as (keyof typeof globalRoots)[]).find((name) => {
+		try {
+			const inside = relative(realpathSync(globalRoots[name]()), realpathSync(packageRoot));
+			return inside !== "" && !inside.startsWith("..") && !isAbsolute(inside);
+		} catch {
+			return false; // That package manager isn't installed.
+		}
+	});
+
+	let restart: [command: string, args: string[]] | undefined;
+	if (owner) {
+		restart = [process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), ...cliArgs]];
+	} else {
+		// One-off runners name themselves in the user agent and point npm_execpath at their CLI.
+		const runner = process.env.npm_config_user_agent?.split("/")[0];
+		const runnerCli = process.env.npm_execpath;
+		const runnerArgs: Record<string, string[]> = {
+			// An explicit --package overrides the npm_config_package npm leaves in the environment.
+			npm: ["exec", "--yes", `--package=${spec}`, "--", pkg.name],
+			pnpm: ["dlx", spec],
+			yarn: ["dlx", spec],
+		};
+		if (runner === "bun") {
+			restart = ["bun", ["x", spec, ...cliArgs]];
+		} else if (runner && runnerCli && runnerArgs[runner]) {
+			const args = [...runnerArgs[runner], ...cliArgs];
+			restart = /\.[cm]?js$/.test(runnerCli) ? [process.execPath, [runnerCli, ...args]] : [runnerCli, args];
+		}
+	}
+
+	if (!restart) {
+		p.log.message(`Run ${lightGreen(`${pm === "bun" ? "bunx" : "npx"} ${spec}`)} to use it.`);
+		return;
+	}
+
+	const update = await p.confirm({
+		message: owner ? `Update your global install to ${latest} and restart?` : `Restart with ${latest}?`,
+		initialValue: true,
+	});
+	if (p.isCancel(update)) process.exit(1);
+	if (!update) return;
+
+	if (owner) {
+		const updateCommand = {
+			bun: `bun add -g ${spec} --no-cache`,
+			npm: `npm install -g ${spec}`,
+			pnpm: `pnpm add -g ${spec}`,
+			yarn: `yarn global add ${spec}`,
+		}[owner];
+		const spin = p.spinner();
+		spin.start(`Updating with ${cyan(updateCommand)}`);
+		let failure = "";
+		try {
+			await promisify(exec)(updateCommand);
+		} catch (err) {
+			failure = (err as { stderr?: string }).stderr?.trim() || String(err);
+		}
+		const installed = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8")).version;
+		if (installed !== latest) {
+			spin.error(`Update failed, continuing with ${pkg.version}. Run ${lightGreen(updateCommand)} yourself.`);
+			if (failure) p.log.message(failure);
+			return;
+		}
+		spin.stop(`Updated to ${latest}`);
+	}
+
+	p.outro(`Restarting with ${latest}...`);
+	process.on("SIGINT", () => {}); // The restarted CLI handles Ctrl+C itself.
+	const child = spawn(restart[0], restart[1], {
+		stdio: "inherit",
+		env: { ...process.env, CREATE_FVTT_MODULE_RESTARTED: "1" },
+	});
+	const code = await new Promise<number | null>((done) => {
+		child.on("close", done);
+		child.on("error", (err) => {
+			p.log.error(`Couldn't restart: ${err.message}`);
+			done(1);
+		});
+	});
+	process.exit(code ?? 1);
 }
 
 import { packs, systems, foundryVersions } from "./options.js";
@@ -84,9 +182,6 @@ if (flags.version) {
 	process.exit(0);
 }
 
-// Keep informational commands offline and avoid exiting with an active fetch connection.
-await checkForUpdates();
-
 const cliTitle: string | undefined = positionals[0] as string | undefined;
 const autoId = flags["auto-id"] as boolean;
 const templateFlag = flags.template as string;
@@ -102,6 +197,10 @@ interface Results extends ScaffoldConfig {
 }
 
 p.intro(`${lightGreen(pkg.name)} v${pkg.version}`);
+
+// Runs after --help/--version so informational commands stay offline.
+await checkForUpdates();
+
 p.log.step(`Creating a new Foundry VTT module...`);
 
 const packageDir = (d: string) => resolve(__dirname, d);
